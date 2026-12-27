@@ -17,11 +17,16 @@
 
     <!-- 主体三栏布局 -->
     <main class="console-body">
-      <!-- 左栏: 摇杆 + 键盘 + 摄像头 -->
+      <!-- 左栏: 摇杆 + 摄像头 + 键盘 -->
       <section class="left-panel">
         <JoystickControl
           :connected="isConnected"
           @velocity-change="onVelocityChange"
+        />
+
+        <CameraView
+          :default-url="cameraStreamUrl"
+          @status="onCameraStatus"
         />
 
         <KeyboardControl
@@ -30,11 +35,6 @@
           :max-angular-speed="maxAngularVelocity"
           @velocity="onKeyboardVelocity"
           @speed-settings-change="onSpeedSettings"
-        />
-
-        <CameraView
-          :default-url="cameraStreamUrl"
-          @status="onCameraStatus"
         />
       </section>
 
@@ -257,7 +257,8 @@ const planData = ref(null)
 const navFeedback = ref(null)
 const imuData = ref(null)
 const runtimeTopics = ref({ ...TOPIC_DEFAULTS })
-const cameraStreamUrl = ref(`http://${window.location.hostname}:8081/`)
+// 摄像头地址由后端 /api/runtime_config 的 camera.stream_url 提供，避免先探测错误的旧端口
+const cameraStreamUrl = ref('')
 
 // ---- 外设在线状态 ----
 const lastOdomAt = ref(0)
