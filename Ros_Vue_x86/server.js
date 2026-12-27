@@ -5,6 +5,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { NavGoalClientTracker } from './nav_goal_clients.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +44,9 @@ class ProcessRegistry {
     all() { return Array.from(this.map.values()); }
 }
 const registry = new ProcessRegistry();
+
+// 导航目标下发客户端（ros2 action send_goal）跟踪器：独立于 registry，不参与 terminateTask
+const navGoalClients = new NavGoalClientTracker();
 
 // 运行时状态：当前导航使用的地图（不含 .yaml 的绝对路径）；地图保存互斥标志
 let currentNavigationMapPath = null;
@@ -431,6 +435,17 @@ app.post('/api/stop_task/:taskName', async (req, res) => {
             });
         }
 
+        // 停止导航时一并回收 navigate_to_pose 客户端（send_goal），
+        // 防止 nav2 停止后客户端永久挂起、并在下次启动导航时重投旧目标
+        let navGoalReap = { targeted: 0, residual: 0 };
+        if (taskName === 'navigation') {
+            try {
+                navGoalReap = await navGoalClients.reapAll('stop_task');
+            } catch (err) {
+                console.error('[stop navigation] 回收导航目标客户端失败:', err.message);
+            }
+        }
+
         // 导航彻底停止后清除“导航中地图”标记
         if (taskName === 'navigation' && !anyResidual) currentNavigationMapPath = null;
 
@@ -439,7 +454,8 @@ app.post('/api/stop_task/:taskName', async (req, res) => {
             platform: process.platform,
             degraded: !IS_LINUX,
             baselinePublishers,
-            tasks: perTask
+            tasks: perTask,
+            navGoals: navGoalReap
         };
 
         if (anyResidual) {
@@ -489,7 +505,7 @@ app.get('/api/list_maps', (req, res) => {
 });
 
 // ======================= 启动导航 =======================
-app.post('/api/start_navigation', (req, res) => {
+app.post('/api/start_navigation', async (req, res) => {
     const { mapPath } = req.body;
     if (!mapPath || mapPath.trim() === '') {
         return res.status(400).json({ success: false, error: '请指定地图路径 (mapPath)' });
@@ -500,6 +516,15 @@ app.post('/api/start_navigation', (req, res) => {
         return res.status(404).json({ success: false, error: '未找到 navigation 任务配置' });
     }
     try {
+        // 上一轮导航未正常停止时可能遗留目标客户端，启动前先清理，避免旧目标被新 nav2 重新接收
+        const navRunning = tasks.some((t) => aliveTargets(registry.get('navigation', t.id)).length > 0);
+        if (!navRunning) {
+            try {
+                await navGoalClients.reapAll('start_navigation');
+            } catch (err) {
+                console.error('[start_navigation] 清理旧目标客户端失败:', err.message);
+            }
+        }
         tasks.forEach((task) => {
             const delay = task.delay || 0;
             const baseArgs = Array.isArray(task.args) ? task.args : [];
@@ -741,6 +766,14 @@ app.post('/api/navigate_to_pose', (req, res) => {
     try {
         // 独立 spawn，非阻塞，不登记 registry（不影响终止/停止算法）
         const proc = spawn('bash', ['-c', cmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        // 跟踪为导航目标客户端：换目标 / 停止导航 / 后端退出时由 navGoalClients 回收
+        navGoalClients.add({
+            requestId,
+            proc,
+            pid: proc.pid,
+            pgid: IS_LINUX ? proc.pid : null,
+            goal: { x: nx, y: ny, yaw: nyaw }
+        });
         let outBuf = '';
         const collect = (buf) => { outBuf = (outBuf + String(buf)).slice(-2000); };
         if (proc.stdout) proc.stdout.on('data', collect);
@@ -750,6 +783,10 @@ app.post('/api/navigate_to_pose', (req, res) => {
             console.log(`[navigate_to_pose ${requestId}] exit=${code} ${tail}`);
         });
         proc.on('error', (err) => console.error(`[navigate_to_pose ${requestId}] spawn error:`, err.message));
+
+        // 最新目标优先：异步回收此前仍在等待 action 结果的客户端进程，避免挂起累积
+        navGoalClients.reapExcept(requestId, 'superseded')
+            .catch((err) => console.error('[nav_goal] 回收被替换目标客户端失败:', err.message));
 
         console.log(`[navigate_to_pose ${requestId}] dispatched goal (${nx.toFixed(2)}, ${ny.toFixed(2)}, yaw=${nyaw.toFixed(2)})`);
         return res.json({ success: true, accepted: true, dispatched: 1, action: navCfg.name, requestId });
@@ -838,6 +875,12 @@ app.get('/api/system-status', (req, res) => {
 // ======================= 退出清理（彻底停止后再退出） =======================
 async function stopAllProcesses() {
     console.log('正在清理所有活跃进程...');
+    try {
+        const navReap = await navGoalClients.reapAll('shutdown');
+        if (navReap.targeted > 0) console.log(`[cleanup nav_goal_clients] reaped=${navReap.targeted} residual=${navReap.residual}`);
+    } catch (err) {
+        console.error('清理导航目标客户端出错:', err.message);
+    }
     const records = registry.all();
     for (const record of records) {
         const result = await terminateTask(record);
