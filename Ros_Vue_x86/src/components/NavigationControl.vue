@@ -21,6 +21,7 @@
           <button class="btn-icon" @click="loadMaps" :disabled="isLoading" title="刷新列表">
             <span :class="['refresh-icon', { spinning: isLoading }]">↻</span>
           </button>
+          <button class="btn-icon btn-delete" @click="openDeleteDialog" :disabled="isLoading || !selectedMap" title="删除选中地图">🗑</button>
         </div>
         <div v-if="maps.length === 0 && !isLoading" class="nav-hint">
           暂无地图，请先完成建图并保存
@@ -53,7 +54,7 @@
         <span v-else class="status-nav-idle">○ 导航节点未运行</span>
       </div>
 
-      <!-- 初始位置设置 (仅导航运行中显示) -->
+      <!-- 初始位置设置 -->
       <div v-if="isNavigating" class="nav-section mt-2">
         <button
           class="nav-btn"
@@ -94,6 +95,20 @@
         {{ errorMsg }}
       </div>
     </div>
+
+    <!-- 删除确认对话框 -->
+    <Teleport to="body">
+      <div v-if="showDeleteDialog" class="dialog-mask" @click.self="showDeleteDialog = false">
+        <div class="dialog-box">
+          <div class="dialog-title">确认删除地图</div>
+          <div class="dialog-body">确定删除地图「<b>{{ deleteTargetName }}</b>」？该操作将同时删除对应的图像文件，且不可恢复。</div>
+          <div class="dialog-actions">
+            <button class="btn dialog-cancel" @click="showDeleteDialog = false">取消</button>
+            <button class="btn dialog-confirm" @click="confirmDelete">删除</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -122,6 +137,9 @@ const selectedMap = ref('')
 const isSettingPose = ref(false)
 const multiPointMode = ref(props.multiPointMode)
 
+const showDeleteDialog = ref(false)
+const deleteTargetName = ref('')
+
 const API_BASE = `http://${window.location.hostname}:3000/api`
 let statusTimer = null
 
@@ -132,7 +150,6 @@ async function loadMaps() {
     const data = await res.json()
     maps.value = data.maps || []
     if (maps.value.length > 0 && !selectedMap.value) {
-      // 自动选择最新的地图（最后一个，按字母排序，时间戳格式会是最新的）
       selectedMap.value = maps.value[maps.value.length - 1].path
     }
   } catch (err) {
@@ -152,6 +169,42 @@ async function checkStatus() {
     if (!data.isRunning) errorMsg.value = ''
   } catch (err) {
     console.error('获取导航状态失败:', err)
+  }
+}
+
+function mapNameFromPath(p) {
+  return String(p || '').split(/[\\/]/).pop()
+}
+
+function openDeleteDialog() {
+  if (!selectedMap.value) return
+  deleteTargetName.value = mapNameFromPath(selectedMap.value)
+  showDeleteDialog.value = true
+}
+
+async function confirmDelete() {
+  const name = deleteTargetName.value
+  showDeleteDialog.value = false
+  if (!name) return
+  errorMsg.value = ''
+  try {
+    const res = await fetch(`${API_BASE}/maps/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+      headers: { 'X-Map-Delete': '1' }
+    })
+    if (res.status === 404) { errorMsg.value = '地图不存在'; return }
+    if (res.status === 409) { errorMsg.value = '这张地图正在导航中，请先关闭导航'; return }
+    if (res.status === 403) { errorMsg.value = '来源非法，拒绝删除'; return }
+    if (res.status === 400) { errorMsg.value = '地图名称无效'; return }
+    const data = await res.json()
+    if (data.success) {
+      await loadMaps()
+      if (mapNameFromPath(selectedMap.value) === name) selectedMap.value = ''
+    } else {
+      errorMsg.value = data.error || '删除失败'
+    }
+  } catch (err) {
+    errorMsg.value = '无法连接到本地控制服务'
   }
 }
 
@@ -186,7 +239,6 @@ async function startNavigation() {
 async function stopNavigation() {
   isLoading.value = true
   errorMsg.value = ''
-  // 停止导航时也退出初始位置模式
   if (isSettingPose.value) {
     isSettingPose.value = false
     emit('update:isSettingPose', false)
@@ -245,220 +297,45 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.nav-section {
-  margin-bottom: 12px;
-}
-
-.nav-label {
-  display: block;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-  text-transform: uppercase;
-    margin-bottom: 6px;
-}
-
-.map-select-group {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.map-select {
-  flex: 1;
-  padding: 8px 10px;
-  background: #ffffff;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 0.8rem;
-  outline: none;
-  cursor: pointer;
-  transition: var(--transition);
-}
-
-.map-select:focus {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15);
-}
-
-.map-select:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.map-select option {
-  background: #ffffff;
-  color: #0f172a;
-}
-
-.btn-icon {
-  width: 34px;
-  height: 34px;
-  background: rgba(99, 102, 241, 0.1);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  color: var(--text-secondary);
-  font-size: 1rem;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: var(--transition);
-  flex-shrink: 0;
-}
-
-.btn-icon:hover {
-  background: rgba(99, 102, 241, 0.2);
-  color: var(--text-primary);
-}
-
-.refresh-icon {
-  display: inline-block;
-  transition: transform 0.5s ease;
-}
-
-.refresh-icon.spinning {
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-.nav-btn {
-  width: 100%;
-  font-weight: 600;
-  padding: 12px;
-}
-
-.nav-status {
-  margin-top: 4px;
-  font-size: 0.82rem;
-}
-
-.status-nav-active {
-  color: #15803d;
-}
-
-.status-nav-idle {
-  color: #64748b;
-}
-
-.nav-hint {
-  margin-top: 6px;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-}
-
-.goal-hint {
-  color: #2563eb;
-  background: rgba(99, 102, 241, 0.08);
-  border: 1px solid rgba(99, 102, 241, 0.2);
-  border-radius: var(--radius-sm);
-  padding: 6px 10px;
-}
-
-.pose-hint {
-  color: #b45309;
-  background: rgba(251, 191, 36, 0.08);
-  border: 1px solid rgba(251, 191, 36, 0.25);
-  border-radius: var(--radius-sm);
-  padding: 6px 10px;
-}
-
-.btn-pose {
-  width: 100%;
-  padding: 10px;
-  font-weight: 600;
-  font-size: 0.82rem;
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
-  color: #b45309;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition: var(--transition);
-}
-
-.btn-pose:hover {
-  background: rgba(251, 191, 36, 0.2);
-}
-
-.btn-pose-active {
-  width: 100%;
-  padding: 10px;
-  font-weight: 600;
-  font-size: 0.82rem;
-  background: rgba(251, 191, 36, 0.25);
-  border: 1px solid #d97706;
-  color: #b45309;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  animation: pose-pulse 1.2s ease-in-out infinite;
-}
-
-.btn-waypoint {
-  width: 100%;
-  padding: 10px;
-  font-weight: 600;
-  font-size: 0.82rem;
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.35);
-  color: #15803d;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition: var(--transition);
-}
-
-.btn-waypoint:hover {
-  background: rgba(34, 197, 94, 0.2);
-}
-
-.btn-waypoint-active {
-  width: 100%;
-  padding: 10px;
-  font-weight: 600;
-  font-size: 0.82rem;
-  background: rgba(34, 197, 94, 0.25);
-  border: 1px solid #16a34a;
-  color: #15803d;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-
-.waypoint-row {
-  margin-top: 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.waypoint-count {
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-}
-
-.btn-clear-waypoints {
-  padding: 4px 10px;
-  font-size: 0.75rem;
-  border-radius: 6px;
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  background: rgba(239, 68, 68, 0.15);
-  color: #dc2626;
-  cursor: pointer;
-}
-
-.btn-clear-waypoints:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-@keyframes pose-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4); }
-  50% { box-shadow: 0 0 0 6px rgba(251, 191, 36, 0); }
-}
-
+.nav-section { margin-bottom: 12px; }
+.nav-label { display: block; font-size: 0.78rem; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
+.map-select-group { display: flex; gap: 6px; align-items: center; }
+.map-select { flex: 1; padding: 8px 10px; background: #ffffff; border: 1px solid var(--border-color); border-radius: var(--radius-sm); color: var(--text-primary); font-family: var(--font-mono); font-size: 0.8rem; outline: none; cursor: pointer; transition: var(--transition); }
+.map-select:focus { border-color: var(--accent-primary); box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15); }
+.map-select:disabled { opacity: 0.5; cursor: not-allowed; }
+.map-select option { background: #ffffff; color: #0f172a; }
+.btn-icon { width: 34px; height: 34px; background: rgba(99, 102, 241, 0.1); border: 1px solid var(--border-color); border-radius: var(--radius-sm); color: var(--text-secondary); font-size: 1rem; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: var(--transition); flex-shrink: 0; }
+.btn-icon:hover { background: rgba(99, 102, 241, 0.2); color: var(--text-primary); }
+.btn-delete { background: rgba(239, 68, 68, 0.1); }
+.btn-delete:hover { background: rgba(239, 68, 68, 0.2); color: #dc2626; }
+.btn-icon:disabled { opacity: 0.45; cursor: not-allowed; }
+.refresh-icon { display: inline-block; transition: transform 0.5s ease; }
+.refresh-icon.spinning { animation: spin 0.8s linear infinite; }
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+.nav-btn { width: 100%; font-weight: 600; padding: 12px; }
+.nav-status { margin-top: 4px; font-size: 0.82rem; }
+.status-nav-active { color: #15803d; }
+.status-nav-idle { color: #64748b; }
+.nav-hint { margin-top: 6px; font-size: 0.78rem; color: var(--text-muted); }
+.goal-hint { color: #2563eb; background: rgba(99, 102, 241, 0.08); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: var(--radius-sm); padding: 6px 10px; }
+.pose-hint { color: #b45309; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.25); border-radius: var(--radius-sm); padding: 6px 10px; }
+.btn-pose { width: 100%; padding: 10px; font-weight: 600; font-size: 0.82rem; background: rgba(251, 191, 36, 0.1); border: 1px solid rgba(251, 191, 36, 0.3); color: #b45309; border-radius: var(--radius-sm); cursor: pointer; transition: var(--transition); }
+.btn-pose:hover { background: rgba(251, 191, 36, 0.2); }
+.btn-pose-active { width: 100%; padding: 10px; font-weight: 600; font-size: 0.82rem; background: rgba(251, 191, 36, 0.25); border: 1px solid #d97706; color: #b45309; border-radius: var(--radius-sm); cursor: pointer; animation: pose-pulse 1.2s ease-in-out infinite; }
+.btn-waypoint { width: 100%; padding: 10px; font-weight: 600; font-size: 0.82rem; background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.35); color: #15803d; border-radius: var(--radius-sm); cursor: pointer; transition: var(--transition); }
+.btn-waypoint:hover { background: rgba(34, 197, 94, 0.2); }
+.btn-waypoint-active { width: 100%; padding: 10px; font-weight: 600; font-size: 0.82rem; background: rgba(34, 197, 94, 0.25); border: 1px solid #16a34a; color: #15803d; border-radius: var(--radius-sm); cursor: pointer; }
+.waypoint-row { margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.waypoint-count { font-size: 0.78rem; color: var(--text-secondary); }
+.btn-clear-waypoints { padding: 4px 10px; font-size: 0.75rem; border-radius: 6px; border: 1px solid rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.15); color: #dc2626; cursor: pointer; }
+.btn-clear-waypoints:disabled { opacity: 0.45; cursor: not-allowed; }
+@keyframes pose-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.4); } 50% { box-shadow: 0 0 0 6px rgba(251, 191, 36, 0); } }
 .mt-2 { margin-top: 8px; }
+.dialog-mask { position: fixed; inset: 0; z-index: 9998; background: rgba(15, 23, 42, 0.5); display: flex; align-items: center; justify-content: center; }
+.dialog-box { background: #fff; border-radius: 10px; padding: 20px; width: 340px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25); }
+.dialog-title { font-weight: 700; font-size: 1rem; margin-bottom: 10px; color: #0f172a; }
+.dialog-body { font-size: 0.85rem; color: #475569; line-height: 1.5; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+.dialog-cancel { padding: 8px 16px; background: #f1f5f9; border: 1px solid var(--border-color); border-radius: 6px; cursor: pointer; }
+.dialog-confirm { padding: 8px 16px; background: #dc2626; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
 </style>

@@ -9,17 +9,32 @@
       </div>
     </header>
 
+    <!-- 全局提示条 -->
+    <div v-if="navGoalHint" class="nav-goal-hint">
+      <span>{{ navGoalHint }}</span>
+      <button type="button" class="nav-goal-hint-close" @click="navGoalHint = ''">✕</button>
+    </div>
+
     <!-- 主体三栏布局 -->
     <main class="console-body">
-      <!-- 左栏: 摇杆 -->
+      <!-- 左栏: 摇杆 + 键盘 + 摄像头 -->
       <section class="left-panel">
         <JoystickControl
           :connected="isConnected"
           @velocity-change="onVelocityChange"
         />
 
+        <KeyboardControl
+          :connected="isConnected"
+          :max-linear-speed="maxLinearVelocity"
+          :max-angular-speed="maxAngularVelocity"
+          @velocity="onKeyboardVelocity"
+          @speed-settings-change="onSpeedSettings"
+        />
+
         <CameraView
           :default-url="cameraStreamUrl"
+          @status="onCameraStatus"
         />
       </section>
 
@@ -42,13 +57,14 @@
           :activeWaypoint="activeWaypoint"
           :navFeedback="navFeedback"
           @goal-set="onGoalSet"
+          @goal-rejected="onGoalRejected"
           @waypoint-add="onWaypointAdd"
           @waypoint-reached="onWaypointReached"
           @initial-pose-set="onInitialPoseSet"
         />
       </section>
 
-      <!-- 右栏: 连接 + 电量 + 话题 -->
+      <!-- 右栏: 连接 + 电量 + 资源 + 外设 + 建图/导航 + 图层 -->
       <section class="right-panel">
         <ConnectionPanel
           :connectionState="connectionState"
@@ -66,6 +82,15 @@
         <TelemetryPanel
           v-if="isConnected"
           :odomData="odomData"
+        />
+
+        <SystemResources v-if="isConnected" :connected="isConnected" />
+
+        <PeripheralStatus
+          v-if="isConnected"
+          :connected="isConnected"
+          :camera-online="cameraOnline"
+          :board-online="boardOnline"
         />
 
         <MappingControl 
@@ -143,6 +168,7 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useFoxglove } from './composables/useFoxglove.js'
 import JoystickControl from './components/JoystickControl.vue'
+import KeyboardControl from './components/KeyboardControl.vue'
 import BatteryStatus from './components/BatteryStatus.vue'
 import SlamMap from './components/SlamMap.vue'
 import ConnectionPanel from './components/ConnectionPanel.vue'
@@ -150,12 +176,15 @@ import TelemetryPanel from './components/TelemetryPanel.vue'
 import MappingControl from './components/MappingControl.vue'
 import NavigationControl from './components/NavigationControl.vue'
 import CameraView from './components/CameraView.vue'
+import SystemResources from './components/SystemResources.vue'
+import PeripheralStatus from './components/PeripheralStatus.vue'
 
 const foxglove = useFoxglove()
 const slamMapRef = ref(null)
 const API_BASE = `http://${window.location.hostname}:3000/api`
 const DEFAULT_WS_URL = `ws://${window.location.hostname}:8765`
 let connectRetryTimer = null
+let nowTimer = null
 
 const TOPIC_DEFAULTS = {
   cmd_vel: '/cmd_vel',
@@ -172,6 +201,26 @@ const TOPIC_DEFAULTS = {
   imu: '/imu'
 }
 
+// ---- 运动速度上限（键盘/摇杆共用上限，持久化） ----
+const SPEED_STORAGE_KEY = 'ros2-web-x86-motion-speeds'
+function clampNum(v, min, max) { return Math.min(max, Math.max(min, Number(v))) }
+function loadSpeeds() {
+  let linear = 0.15
+  let angular = 0.8
+  try {
+    const raw = localStorage.getItem(SPEED_STORAGE_KEY)
+    if (raw) {
+      const p = JSON.parse(raw)
+      if (Number.isFinite(Number(p.linear))) linear = clampNum(p.linear, 0.01, 3)
+      if (Number.isFinite(Number(p.angular))) angular = clampNum(p.angular, 0.01, 6)
+    }
+  } catch (e) { /* ignore */ }
+  return { linear, angular }
+}
+const initialSpeeds = loadSpeeds()
+const maxLinearVelocity = ref(initialSpeeds.linear)
+const maxAngularVelocity = ref(initialSpeeds.angular)
+
 // ---- 建图状态 (跨组件共享) ----
 const mappingActive = ref(false)
 
@@ -183,6 +232,15 @@ const waypointQueue = ref([])
 const activeWaypoint = ref(null)
 const waypointAdvancing = ref(false)
 const FEEDBACK_REACHED_THRESHOLD = 0.10
+
+// ---- 全局提示 ----
+const navGoalHint = ref('')
+let navGoalHintTimer = null
+function showNavHint(msg, ms = 4000) {
+  navGoalHint.value = msg
+  if (navGoalHintTimer) clearTimeout(navGoalHintTimer)
+  if (ms > 0) navGoalHintTimer = setTimeout(() => { navGoalHint.value = '' }, ms)
+}
 
 // ---- 状态 ----
 const topics = ref([])
@@ -200,6 +258,12 @@ const navFeedback = ref(null)
 const imuData = ref(null)
 const runtimeTopics = ref({ ...TOPIC_DEFAULTS })
 const cameraStreamUrl = ref(`http://${window.location.hostname}:8081/`)
+
+// ---- 外设在线状态 ----
+const lastOdomAt = ref(0)
+const lastBatteryAt = ref(0)
+const nowTick = ref(Date.now())
+const cameraOnline = ref(null)
 
 // ---- 图层控制 ----
 const mapLayers = ref({
@@ -224,13 +288,18 @@ let scanSubId = null
 let tfSubId = null
 let odomSubId = null
 let planSubId = null
-let feedbackSubId = null // 导航反馈订阅 ID
+let feedbackSubId = null
 let imuSubId = null
 
 // ---- 计算属性 ----
 const connectionState = computed(() => foxglove.connectionState.value)
 const errorMessage = computed(() => foxglove.errorMessage.value)
 const isConnected = computed(() => connectionState.value === 'connected')
+
+const boardOnline = computed(() => {
+  const now = nowTick.value
+  return (now - lastOdomAt.value < 15000) || (now - lastBatteryAt.value < 15000)
+})
 
 const statusText = computed(() => {
   switch (connectionState.value) {
@@ -248,11 +317,9 @@ function handleConnect(url = DEFAULT_WS_URL) {
 }
 
 function onMappingStarted() {
-  // 建图开始时自动重置地图视图
   slamMapRef.value?.resetView()
 }
 
-// 清空所有订阅数据
 function clearAllData() {
   batteryPercentage.value = -1
   batteryVoltage.value = 0
@@ -262,15 +329,14 @@ function clearAllData() {
   tfData.value = null
   odomData.value = null
   planData.value = null
-  navFeedback.value = null // 清除导航反馈数据
+  navFeedback.value = null
   imuData.value = null
   waypointQueue.value = []
   activeWaypoint.value = null
   topics.value = []
 }
 
-function handleDisconnect() {
-  foxglove.disconnect()
+function resetChannelHandles() {
   cmdVelChannelId = null
   goalPoseChannelId = null
   initialPoseChannelId = null
@@ -281,9 +347,14 @@ function handleDisconnect() {
   tfSubId = null
   odomSubId = null
   planSubId = null
-  feedbackSubId = null // 清除订阅 ID
+  feedbackSubId = null
   imuSubId = null
   clearAllData()
+}
+
+function handleDisconnect() {
+  foxglove.disconnect()
+  resetChannelHandles()
 }
 
 async function loadRuntimeConfig() {
@@ -298,99 +369,92 @@ async function loadRuntimeConfig() {
   }
 }
 
-/**
- * 当服务器广播可用频道后，自动:
- * 1. Advertise /cmd_vel (用于发布摇杆指令)
- * 2. Subscribe /battery_state (电量)
- * 3. Subscribe /map (SLAM 地图)
- */
 function onChannelsReady(event) {
   const channels = event.detail
   topics.value = channels
 
-  // 1. 声明 /cmd_vel 发布频道
   if (!cmdVelChannelId) {
     cmdVelChannelId = foxglove.clientAdvertise(runtimeTopics.value.cmd_vel, 'geometry_msgs/Twist', 'json')
   }
 
-  // 2. 订阅 /battery (电压值，单位可能是 0.1V)
   if (!batterySubId) {
     batterySubId = foxglove.subscribe(runtimeTopics.value.battery, (data) => {
-      // std_msgs/msg/UInt16 → data 字段
+      lastBatteryAt.value = Date.now()
+      if (data && data.percentage !== undefined) {
+        const p = Number(data.percentage)
+        if (Number.isFinite(p) && p >= 0) {
+          batteryPercentage.value = Math.max(0, Math.min(100, Math.round(p * 100)))
+        }
+        const v = Number(data.voltage)
+        if (Number.isFinite(v)) {
+          batteryVoltage.value = v.toFixed(1)
+        }
+        return
+      }
       if (data.data !== undefined) {
         batteryVoltage.value = (data.data / 10).toFixed(1)
-        
-        // 自动推算百分比 (根据常见的 2S 或 3S 锂电池范围)
         const raw = data.data
-        if (raw > 90) { // 可能是 3S (9.6V - 12.6V)
+        if (raw > 90) {
           batteryPercentage.value = Math.max(0, Math.min(100, Math.round((raw - 96) / (126 - 96) * 100)))
-        } else { // 可能是 2S (6.4V - 8.4V)
+        } else {
           batteryPercentage.value = Math.max(0, Math.min(100, Math.round((raw - 64) / (84 - 64) * 100)))
         }
       }
     })
   }
 
-  // 3. 订阅 /map
   if (!mapSubId) {
     mapSubId = foxglove.subscribe(runtimeTopics.value.map, (data) => {
       mapData.value = data
     })
   }
 
-  // 4. 订阅 /scan
   if (!costmapSubId) {
     costmapSubId = foxglove.subscribe(runtimeTopics.value.costmap, (data) => {
       costmapData.value = data
     })
   }
 
-  // 5. 订阅 /scan
   if (!scanSubId) {
     scanSubId = foxglove.subscribe(runtimeTopics.value.scan, (data) => {
       scanData.value = data
     })
   }
 
-  // 6. 订阅 /tf
   if (!tfSubId) {
     tfSubId = foxglove.subscribe(runtimeTopics.value.tf, (data) => {
       tfData.value = data
     })
   }
 
-  // 7. 订阅 /odom
   if (!odomSubId) {
     odomSubId = foxglove.subscribe(runtimeTopics.value.odom, (data) => {
       odomData.value = data
+      lastOdomAt.value = Date.now()
     })
   }
 
-  // 8. 声明 /goal_pose 发布频道
+  // /goal_pose 发布频道保留（回退用，不作主通道）
   if (!goalPoseChannelId) {
     goalPoseChannelId = foxglove.clientAdvertise(runtimeTopics.value.goal_pose, 'geometry_msgs/PoseStamped', 'json')
   }
 
-  // 9. 订阅 /plan (导航路径)
   if (!planSubId) {
     planSubId = foxglove.subscribe(runtimeTopics.value.plan, (data) => {
       planData.value = data
     })
   }
 
-  // 10. 声明 /initialpose 发布频道
   if (!initialPoseChannelId) {
     initialPoseChannelId = foxglove.clientAdvertise(runtimeTopics.value.initial_pose, 'geometry_msgs/PoseWithCovarianceStamped', 'json')
   }
 
-  // 11. 订阅导航反馈 (距离与预计时间)
   if (!feedbackSubId) {
     feedbackSubId = foxglove.subscribe(runtimeTopics.value.navigate_feedback, (data) => {
       navFeedback.value = normalizeNavFeedback(data)
     })
   }
 
-  // 12. 订阅 IMU（可配置，当前仅缓存数据）
   if (!imuSubId) {
     imuSubId = foxglove.subscribe(runtimeTopics.value.imu, (data) => {
       imuData.value = data
@@ -401,7 +465,6 @@ function onChannelsReady(event) {
 function normalizeNavFeedback(data) {
   if (!data || typeof data !== 'object') return null
 
-  // 已解析扁平结构
   if (typeof data.distance_remaining === 'number' || data.estimated_time_remaining) {
     const eta = data.estimated_time_remaining || {}
     return {
@@ -413,7 +476,6 @@ function normalizeNavFeedback(data) {
     }
   }
 
-  // action 标准结构: { feedback: { distance_remaining, estimated_time_remaining } }
   if (data.feedback && typeof data.feedback === 'object') {
     const eta = data.feedback.estimated_time_remaining || {}
     return {
@@ -428,7 +490,6 @@ function normalizeNavFeedback(data) {
   return null
 }
 
-// 监听频道就绪事件
 window.addEventListener('foxglove:channels', onChannelsReady)
 window.addEventListener('foxglove:channels_update', onChannelsReady)
 onUnmounted(() => {
@@ -437,25 +498,96 @@ onUnmounted(() => {
   handleDisconnect()
 })
 
-// ---- 摇杆速度变化 → 发送 Twist ----
+watch(connectionState, (state) => {
+  if (state !== 'connected') resetChannelHandles()
+})
+
+// ---- 前置校验（连接 → 导航已启动） ----
+function checkNavPrerequisites() {
+  if (!isConnected.value) return { ok: false, reason: '请先连接机器人' }
+  if (!navigationActive.value) return { ok: false, reason: '请先点击“开始导航”（并选择地图）' }
+  return { ok: true }
+}
+
+// ---- 通过后端 action 下发导航目标 ----
+async function postNavigateGoal(x, y, yaw = 0) {
+  try {
+    const res = await fetch(`${API_BASE}/navigate_to_pose`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ x, y, yaw })
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok && data.success) {
+      return true
+    }
+    showNavHint(data.error || `导航目标下发失败(${res.status})`)
+    return false
+  } catch (err) {
+    showNavHint('无法连接本地控制服务')
+    return false
+  }
+}
+
+// ---- 摇杆速度变化 → 发送 Twist（导航中拦截，保持 /cmd_vel 单一主人） ----
 function onVelocityChange({ linearX, angularZ }) {
+  if (navigationActive.value) { showNavHint('导航中请勿手动控车', 2500); return }
   if (cmdVelChannelId && isConnected.value) {
     foxglove.sendTwist(cmdVelChannelId, linearX, angularZ)
   }
 }
 
-// ---- 导航目标点设定 ----
-function onGoalSet({ x, y }) {
-  if (multiPointMode.value) return
-  if (goalPoseChannelId && isConnected.value) {
-    foxglove.sendGoalPose(goalPoseChannelId, x, y, 0)
+// ---- 键盘卡片速度事件 → 统一单一发送出口（导航中拦截） ----
+function onKeyboardVelocity({ linearX, angularZ }) {
+  if (navigationActive.value) { showNavHint('导航中请勿手动控车', 2500); return }
+  if (cmdVelChannelId && isConnected.value) {
+    foxglove.sendTwist(cmdVelChannelId, linearX, angularZ)
   }
 }
 
-function sendGoalPose(x, y) {
-  if (goalPoseChannelId && isConnected.value) {
-    foxglove.sendGoalPose(goalPoseChannelId, x, y, 0)
+// ---- 速度上限变更 → 更新并持久化 ----
+function onSpeedSettings({ linear, angular }) {
+  maxLinearVelocity.value = clampNum(linear, 0.01, 3)
+  maxAngularVelocity.value = clampNum(angular, 0.01, 6)
+  try {
+    localStorage.setItem(SPEED_STORAGE_KEY, JSON.stringify({
+      linear: maxLinearVelocity.value,
+      angular: maxAngularVelocity.value
+    }))
+  } catch (e) { /* ignore */ }
+}
+
+// ---- 摄像头状态 ----
+function onCameraStatus({ online }) {
+  cameraOnline.value = !!online
+}
+
+// ---- 双击地图设定导航目标（改为后端 action 下发） ----
+async function onGoalSet({ x, y }) {
+  if (multiPointMode.value) return
+  const pre = checkNavPrerequisites()
+  if (!pre.ok) { showNavHint(pre.reason); return }
+  await postNavigateGoal(x, y, 0)
+}
+
+// ---- 未就绪双击的分级提示 ----
+function onGoalRejected({ reason } = {}) {
+  if (reason === 'setting_pose') {
+    showNavHint('正在设置初始位置，请先完成再设目标')
+  } else if (!isConnected.value) {
+    showNavHint('请先连接机器人')
+  } else if (!navigationActive.value) {
+    showNavHint('请先点击“开始导航”（并选择地图），再双击设定目标')
+  } else {
+    showNavHint('当前无法设定导航目标')
   }
+}
+
+// ---- 多点导航：逐点通过后端 action 下发 ----
+async function sendGoalPose(x, y) {
+  const pre = checkNavPrerequisites()
+  if (!pre.ok) { showNavHint(pre.reason); return false }
+  return postNavigateGoal(x, y, 0)
 }
 
 function dispatchNextWaypoint() {
@@ -491,6 +623,9 @@ function clearWaypoints() {
   waypointQueue.value = []
   activeWaypoint.value = null
   waypointAdvancing.value = false
+  // 清空全部航点/退出多点/停止导航时同步清除规划路径展示
+  planData.value = null
+  slamMapRef.value?.clearGoal()
 }
 
 function onWaypointReached() {
@@ -502,7 +637,6 @@ function onInitialPoseSet({ x, y, yaw }) {
   if (initialPoseChannelId && isConnected.value) {
     foxglove.sendInitialPose(initialPoseChannelId, x, y, yaw)
   }
-  // 自动退出初始位置模式
   isSettingPose.value = false
 }
 
@@ -526,83 +660,6 @@ watch(() => navFeedback.value?.distance_remaining, (distance) => {
   }
 })
 
-// ======================== WASD 键盘控制 ========================
-const keyboardState = {
-  w: false,
-  a: false,
-  s: false,
-  d: false
-}
-let keyboardInterval = null
-
-// 线速度上限与角速度上限 (可根据情况修改)
-const MAX_LINEAR_VEL = 0.15
-const MAX_ANGULAR_VEL = 0.8
-
-function updateKeyboardControl() {
-  if (!cmdVelChannelId || !isConnected.value) return
-
-  let linearX = 0
-  let angularZ = 0
-
-  if (keyboardState.w) linearX += MAX_LINEAR_VEL
-  if (keyboardState.s) linearX -= MAX_LINEAR_VEL
-  if (keyboardState.a) angularZ += MAX_ANGULAR_VEL
-  if (keyboardState.d) angularZ -= MAX_ANGULAR_VEL
-
-  foxglove.sendTwist(cmdVelChannelId, linearX, angularZ)
-}
-
-function stopKeyboardControl(sendStop = true) {
-  keyboardState.w = false
-  keyboardState.a = false
-  keyboardState.s = false
-  keyboardState.d = false
-
-  if (keyboardInterval) {
-    clearInterval(keyboardInterval)
-    keyboardInterval = null
-  }
-
-  if (sendStop && cmdVelChannelId && isConnected.value) {
-    foxglove.sendTwist(cmdVelChannelId, 0, 0)
-  }
-}
-
-function handleKeyDown(e) {
-  // 防止在输入框内打字时触发移动
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
-
-  const key = e.key.toLowerCase()
-  if (['w', 'a', 's', 'd'].includes(key)) {
-    if (!keyboardState[key]) {
-      keyboardState[key] = true
-      
-      // 按第一下键时，开启 20Hz 的控制循环
-      if (!keyboardInterval) {
-        updateKeyboardControl() // 立即发一次
-        keyboardInterval = setInterval(updateKeyboardControl, 50)
-      }
-    }
-  }
-}
-
-function handleKeyUp(e) {
-  const key = e.key.toLowerCase()
-  if (['w', 'a', 's', 'd'].includes(key)) {
-    keyboardState[key] = false
-    
-    // 如果所有键都松开了，停止循环并发送一次 0 速度
-    if (!keyboardState.w && !keyboardState.a && !keyboardState.s && !keyboardState.d) {
-      stopKeyboardControl()
-    }
-  }
-}
-
-function handleWindowBlur() {
-  stopKeyboardControl()
-}
-
 onMounted(() => {
   loadRuntimeConfig()
   handleConnect()
@@ -611,9 +668,7 @@ onMounted(() => {
       handleConnect()
     }
   }, 5000)
-  window.addEventListener('keydown', handleKeyDown)
-  window.addEventListener('keyup', handleKeyUp)
-  window.addEventListener('blur', handleWindowBlur)
+  nowTimer = setInterval(() => { nowTick.value = Date.now() }, 1000)
 })
 
 onUnmounted(() => {
@@ -621,10 +676,33 @@ onUnmounted(() => {
     clearInterval(connectRetryTimer)
     connectRetryTimer = null
   }
-  window.removeEventListener('keydown', handleKeyDown)
-  window.removeEventListener('keyup', handleKeyUp)
-  window.removeEventListener('blur', handleWindowBlur)
-  stopKeyboardControl(false)
+  if (nowTimer) {
+    clearInterval(nowTimer)
+    nowTimer = null
+  }
+  if (navGoalHintTimer) clearTimeout(navGoalHintTimer)
 })
-
 </script>
+
+<style scoped>
+.nav-goal-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px 12px 0;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  color: #1d4ed8;
+  font-size: 0.85rem;
+}
+.nav-goal-hint-close {
+  border: none;
+  background: transparent;
+  color: #1d4ed8;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+</style>

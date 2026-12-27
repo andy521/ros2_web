@@ -158,7 +158,7 @@ const settingMsg = ref('')
 const arriveMsg = ref('')
 const singleGoalReachedNotified = ref(false)
 
-const emit = defineEmits(['goal-set', 'waypoint-add', 'waypoint-reached', 'initial-pose-set', 'update:isSettingPose'])
+const emit = defineEmits(['goal-set', 'waypoint-add', 'waypoint-reached', 'initial-pose-set', 'update:isSettingPose', 'goal-rejected'])
 const waypointReachThreshold = 0.10
 const reachedWaypointKey = ref('')
 
@@ -625,13 +625,29 @@ watch(() => props.layers, () => {
   requestDraw()
 }, { deep: true })
 
-// 监听导航路径变化
+// 监听导航路径变化（整条替换 + 清空重绘 + 非法点过滤 + 空poses防闪断）
 watch(() => props.planData, (newData) => {
-  if (!newData || !newData.poses) {
+  // 显式清空（到达/停止/断连等生命周期）：清路径并立即重绘，消除画布残留
+  if (newData === null || newData === undefined) {
     navPathPoints.value = []
+    requestDraw()
     return
   }
-  navPathPoints.value = newData.poses.map(p => ({ x: p.position.x, y: p.position.y }))
+  const poses = newData.poses
+  if (!Array.isArray(poses)) {
+    navPathPoints.value = []
+    requestDraw()
+    return
+  }
+  // 偶发空 poses（非显式清空）保留上一条有效路径，避免闪断
+  if (poses.length === 0) {
+    if (navPathPoints.value.length <= 1) { navPathPoints.value = []; requestDraw() }
+    return
+  }
+  // 整条替换，过滤非法点
+  navPathPoints.value = poses
+    .map(p => ({ x: p && p.position ? p.position.x : NaN, y: p && p.position ? p.position.y : NaN }))
+    .filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y))
   requestDraw()
 }, { deep: true })
 
@@ -859,7 +875,10 @@ function onMouseUp(e) {
 
 // 双击设定导航目标点
 function onDblClick(e) {
-  if (!props.isNavigating) return
+  if (!props.isNavigating) {
+    emit('goal-rejected', { reason: 'nav_not_started' })
+    return
+  }
   if (props.isSettingPose) return
   const rect = containerRef.value.getBoundingClientRect()
   const canvasX = (e.clientX - rect.left - offsetX.value) / scale.value
@@ -999,6 +1018,7 @@ watch(() => [props.isNavigating, props.multiPointMode, goalPoint.value, robotPos
   if (reached) {
     singleGoalReachedNotified.value = true
     goalPoint.value = null
+    navPathPoints.value = []
     requestDraw()
     arriveMsg.value = '已到达导航点'
     setTimeout(() => { arriveMsg.value = '' }, 2500)

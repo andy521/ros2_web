@@ -322,6 +322,19 @@ function handleCdrMessage(subId, channel, buffer, offset) {
         if (channel.schemaName === 'std_msgs/msg/UInt16' || channel.schemaName === 'std_msgs/UInt16') {
             const value = reader.readUint16()
             callback({ data: value })
+        } else if (channel.schemaName === 'sensor_msgs/msg/BatteryState' || channel.schemaName === 'sensor_msgs/BatteryState') {
+            // sensor_msgs/BatteryState：header + voltage/temperature/current/charge/capacity/design_capacity/percentage
+            reader.readInt32()   // header.stamp.sec
+            reader.readUint32()  // header.stamp.nanosec
+            reader.readString()  // header.frame_id
+            const voltage = reader.readFloat32()    // 电压 V
+            reader.readFloat32() // temperature °C
+            reader.readFloat32() // current A
+            reader.readFloat32() // charge Ah
+            reader.readFloat32() // capacity Ah
+            reader.readFloat32() // design_capacity Ah
+            const percentage = reader.readFloat32() // 剩余电量 0-1
+            callback({ voltage, percentage })
         } else if (channel.schemaName === 'std_msgs/msg/Int32' || channel.schemaName === 'std_msgs/Int32') {
             const value = reader.readInt32()
             callback({ data: value })

@@ -26,8 +26,8 @@
         ],
         "mapping": [
             {
-                "id": "mapCartographer",
-                "description": "Cartographer 建图算法",
+                "id": "gmapping_2d",
+                "description": "Gmapping 2D 激光建图",
                 "command": "ros2",
                 "args": [
                     "launch",
@@ -63,12 +63,18 @@
         "save_dir": "/home/chuyun/xuegeros_ws/src/xuegecar_navigation2/maps"
     },
     "maps_dir": "/home/chuyun/xuegeros_ws/src/xuegecar_navigation2/maps",
+    "navigate_action": {
+        "name": "/navigate_to_pose",
+        "type": "nav2_msgs/action/NavigateToPose",
+        "frame_id": "map"
+    },
     "camera": {
-        "stream_url": ""
+        "stream_url": "http://192.168.3.72:81/",
+        "type": "mjpeg"
     },
     "topics": {
         "cmd_vel": "/cmd_vel",
-        "battery": "/battery",
+        "battery": "/battery_state",
         "map": "/map",
         "costmap": "/global_costmap/costmap",
         "scan": "/scan",
